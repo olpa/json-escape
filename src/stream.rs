@@ -92,8 +92,139 @@ use crate::{
     token::{UnescapeTokens, UnescapedToken, unescape},
 };
 
-// TODO: Doc
-/// Coming...
+/// Drives an `UnescapeStream` with runtime-agnostic I/O expressions.
+///
+/// This macro provides an ergonomic, high-level wrapper for processing a stream
+/// of JSON string bytes. It hides the manual boilerplate of looping, calling
+/// `try_unescape_next`, and handling boundary conditions, and automatically calls
+/// `finish()` at the end.
+///
+/// # Rationale
+///
+/// The key feature of this macro is that it is **runtime-agnostic**.
+/// Because the `Read` and `Write` arguments are expressions, you can use
+/// this macro identically in both synchronous functions (e.g., with `std::io::Read`)
+/// and asynchronous functions (e.g., with `tokio::io::AsyncRead` and `.await`).
+///
+/// It avoids the "function coloring" problem, where you would otherwise need
+/// separate `unescape_sync` and `unescape_async` helper functions.
+///
+/// # Parameters
+///
+/// - `Read: { ... }`: An expression that provides the next chunk of byte data.
+///   This expression **must** evaluate to a value compatible with `Option<impl AsRef<[u8]>>`.
+///   - `Some(bytes)` provides the next chunk to the unescaper.
+///   - `None` signals the end of the stream (EOF).
+///
+/// - `Write: |$token| { ... }`: A closure-like expression that processes an
+///   `UnescapedToken`. The token will be available under the identifier you provide
+///   (e.g., `$token`).
+///
+/// # Examples
+///
+/// ### Synchronous Example (from an iterator)
+///
+/// ```rust
+/// use json_escape::stream::{unescape_stream_into, UnescapeStream};
+/// use json_escape::token::UnescapedToken;
+/// use std::str;
+///
+/// fn sync_stream() -> Result<(), Box<dyn std::error::Error>> {
+///     // The surrogate pair `\uD83D\uDE00` (😀) is split across parts.
+///     let mut parts = vec![
+///         br#"{"message": "Hello, W\"orld! \uD83D"#.as_slice(),
+///         br#"\uDE00"}"#.as_slice(),
+///     ]
+///     .into_iter();
+///
+///     let mut unescaped_string = String::new();
+///
+///     unescape_stream_into! {
+///         Read: {
+///             parts.next() // This is sync
+///         },
+///         Write: |token| {
+///             match token { // This is sync
+///                  UnescapedToken::Literal(literal) => {
+///                      unescaped_string.push_str(str::from_utf8(literal)?)
+///                  }
+///                  UnescapedToken::Unescaped(ch) => unescaped_string.push(ch),
+///              }
+///         },
+///     };
+///
+///     assert_eq!(unescaped_string, r#"{"message": "Hello, W"orld! 😀"}"#);
+///     Ok(())
+/// }
+///
+/// sync_stream().unwrap();
+/// ```
+///
+/// ### Asynchronous Example (from an async stream)
+///
+/// ```rust
+/// use json_escape::stream::{unescape_stream_into, UnescapeStream};
+/// use json_escape::token::UnescapedToken;
+/// use std::str;
+///
+/// // A simple async iterator for the example
+/// struct AsyncIter<'a> {
+///     iter: <Vec<&'a [u8]> as IntoIterator>::IntoIter,
+/// }
+/// impl<'a> AsyncIter<'a> {
+///     async fn next(&mut self) -> Option<&'a [u8]> {
+///         self.iter.next()
+///     }
+/// }
+///
+/// // A simple async writer for the example
+/// struct AsyncWrite {
+///     write: String,
+/// }
+/// impl AsyncWrite {
+///     async fn write(
+///         &mut self,
+///         token: UnescapedToken<'_>,
+///     ) -> Result<(), Box<dyn std::error::Error>> {
+///         match token {
+///             UnescapedToken::Literal(literal) => {
+///                 self.write.push_str(str::from_utf8(literal)?)
+///             }
+///             UnescapedToken::Unescaped(ch) => self.write.push(ch),
+///         }
+///         Ok(())
+///     }
+/// }
+///
+/// async fn async_stream() -> Result<(), Box<dyn std::error::Error>> {
+///     let mut parts = AsyncIter {
+///         iter: vec![
+///             br#"{"message": "Hello, W\"orld! \uD83D"#.as_slice(),
+///             br#"\uDE00"}"#.as_slice(),
+///         ]
+///         .into_iter(),
+///     };
+///
+///     let mut unescaped_string = AsyncWrite {
+///         write: String::new(),
+///     };
+///
+///     unescape_stream_into! {
+///         Read: {
+///             parts.next().await // This is async
+///         },
+///         Write: |token| {
+///             unescaped_string.write(token).await? // This is async
+///         },
+///     };
+///
+///     assert_eq!(
+///         unescaped_string.write,
+///         r#"{"message": "Hello, W"orld! 😀"}"#
+///     );
+///     Ok(())
+/// }
+/// ```
 #[macro_export]
 macro_rules! unescape_stream_into {
     (
@@ -107,18 +238,27 @@ macro_rules! unescape_stream_into {
         /// Provide the read op (async/sync) as an expression resulting in Option<impl AsRef<[u8]>>
         /// like:
         /// ```rust
+        /// # use json_escape::stream::unescape_stream_into;
+        /// # fn dummy() -> Result<(), Box<dyn std::error::Error>> {
+        /// # let mut src = std::io::Cursor::new(b"");
+        /// # let buf = &mut [0u8; 10];
+        /// # use std::io::Read;
         /// unescape_stream_into! {
         ///     Read: {
         ///         // perform read... like
-        ///         let read = src.read(buf).await?;
+        ///         let read = src.read(buf)?;
         ///         if read > 0 {
-        ///             Some(buf)
+        ///             Some(&buf[..read])
         ///         } else {
         ///             None
         ///         }
+        ///     },
+        ///     Write: |token| {
+        ///         // ...
         ///     }
-        ///     ....
-        /// }
+        /// };
+        /// # Ok(())
+        /// # }
         /// ```
         /// Since we're in macro, the op can return error and other things the surrounding function can catch
         #[allow(dead_code)]
@@ -132,17 +272,21 @@ macro_rules! unescape_stream_into {
         /// Provide the write op (async/sync) as an expression taking UnescapedToken<'_>
         /// like:
         /// ```rust
+        /// # use json_escape::stream::unescape_stream_into;
         /// unescape_stream_into! {
-        ///     ...
+        ///     Read: {
+        ///         // ...
+        ///         None::<&[u8]>
+        ///     },
         ///     Write: |token| {
         ///         println!("{token:#?}")
         ///     }
-        /// }
+        /// };
         /// ```
         #[allow(dead_code)]
         #[allow(non_snake_case)]
         #[allow(unused_variables)]
-        fn $Write($token: $crate::stream::UnescapedToken<'_>) {
+        fn $Write($token: $crate::token::UnescapedToken<'_>) {
             unimplemented!();
         }
 
@@ -389,6 +533,10 @@ impl UnescapeStream {
     ///   invalid escape sequence or incomplete data at the end of the stream).
     /// - [`UnescapeFnError::Dst`] if the `dst` function returns an error.
     #[inline]
+    #[deprecated(
+        since = "0.3.1",
+        note = "This sync-only function is superseded by the runtime-agnostic `unescape_stream_into!` macro."
+    )]
     pub fn unescape_from_fn<Src, Dst, SrcError, DstError, B>(
         self,
         src: Src,
@@ -399,6 +547,7 @@ impl UnescapeStream {
         Dst: FnMut(UnescapedToken<'_>) -> Result<(), DstError>,
         B: AsRef<[u8]>,
     {
+        #[allow(deprecated)]
         self.unescape_from_source(
             FnMutChunkSource {
                 closure: src,
@@ -427,6 +576,11 @@ impl UnescapeStream {
     /// - `UnescapeFnError::Unescape`: The data is malformed (e.g., an invalid escape sequence).
     /// - `UnescapeFnError::Dst`: An error from the destination (`dst`).
     #[inline]
+    #[deprecated(
+        since = "0.3.1",
+        note = "This sync-only function is superseded by the runtime-agnostic `unescape_stream_into!` macro."
+    )]
+    #[allow(deprecated)]
     pub fn unescape_from_source<Src, Dst, SrcError, DstError>(
         mut self,
         mut src: Src,
@@ -560,6 +714,10 @@ impl<'a, 'b> Iterator for UnescapeNext<'a, 'b> {
 /// solves that by making the source a mutable object that you call repeatedly.
 ///
 /// Async functionality can be achieved by the original API
+#[deprecated(
+    since = "0.3.1",
+    note = "This sync-only trait is superseded by the runtime-agnostic `unescape_stream_into!` macro."
+)]
 pub trait ChunkSource {
     /// The type of error that can occur when reading a chunk.
     type Error;
@@ -579,6 +737,7 @@ pub trait ChunkSource {
     fn next_chunk<'a>(&'a mut self) -> Option<Result<Self::Chunk<'a>, Self::Error>>;
 }
 
+#[allow(deprecated)]
 impl<T> ChunkSource for &mut T
 where
     T: ChunkSource,
@@ -602,12 +761,17 @@ where
 /// operation. You can configure the buffer size to balance memory usage and I/O
 /// performance.
 #[cfg(feature = "std")]
-pub struct ReadChunkSource<R, B> {
+#[deprecated(
+    since = "0.3.1",
+    note = "This sync-only struct is superseded by the runtime-agnostic `unescape_stream_into!` macro."
+)]
+pub struct ReadChunkSource<R, B = Vec<u8>> {
     reader: R,
     buffer: B,
 }
 
 #[cfg(feature = "std")]
+#[allow(deprecated)]
 impl<R, B> ReadChunkSource<R, B> {
     /// Creates a new `ReadChunkSource` with the given reader and a pre-allocated buffer.
     ///
@@ -616,17 +780,17 @@ impl<R, B> ReadChunkSource<R, B> {
         Self { reader, buffer }
     }
 
-    /// Creates a new `ReadChunkSource` with the specified buffer capacity.
+    /// Creates a new `ReadChunkSource` with the specified buffer size.
     ///
     /// This is a convenience method that creates a new `Vec<u8>` with the given
-    /// capacity to use as the internal buffer.
-    //
-    // TODO: This does nothing... it'll not read shit.
-    pub fn with_capacity(reader: R, capacity: usize) -> ReadChunkSource<R, Vec<u8>> {
-        ReadChunkSource::new(reader, Vec::with_capacity(capacity))
+    /// *length* (not just capacity) to use as the internal buffer.
+    pub fn with_buffer_size(reader: R, size: usize) -> ReadChunkSource<R, Vec<u8>> {
+        // Vec::with_capacity(size) creates a Vec with len() == 0.
+        ReadChunkSource::new(reader, std::vec![0u8; size])
     }
 }
 
+#[allow(deprecated)]
 impl<R, B> ChunkSource for ReadChunkSource<R, B>
 where
     R: std::io::Read,
@@ -688,6 +852,7 @@ where
     }
 }
 
+#[allow(deprecated)]
 impl<'s, F, B, E> ChunkSource for FnMutChunkSource<'s, F, B, E>
 where
     F: FnMut() -> Option<Result<B, E>>,
@@ -790,7 +955,7 @@ mod tests {
         let unescaper = UnescapeStream::new();
         let mut parts = parts.into_iter();
         let mut output = String::new();
-
+        #[allow(deprecated)]
         unescaper.unescape_from_fn::<_, _, Infallible, Infallible, _>(
             || parts.next().map(Ok),
             |token| {
@@ -1032,6 +1197,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_unescape_from_source_src_error() {
         let unescaper = UnescapeStream::new();
         let mut parts = alloc::vec![Ok(b"hello".as_slice()), Err("read error")].into_iter();
@@ -1044,6 +1210,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_unescape_from_source_dst_error() {
         let unescaper = UnescapeStream::new();
         let mut parts = alloc::vec![Result::<_, ()>::Ok("hello")].into_iter();

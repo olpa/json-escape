@@ -1,4 +1,5 @@
 //! Demonstrates streaming unescape from a file using `UnescapeStream::unescape_from_fn`.
+#![allow(deprecated)]
 
 use json_escape::stream::ReadChunkSource;
 use json_escape::{stream::UnescapeStream, token::UnescapedToken};
