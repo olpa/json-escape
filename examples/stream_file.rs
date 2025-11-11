@@ -1,7 +1,7 @@
 //! Demonstrates streaming unescape from a file using `UnescapeStream`.
 
-use json_escape::unescape_stream_into;
 use json_escape::token::UnescapedToken;
+use json_escape::unescape_stream_into;
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
