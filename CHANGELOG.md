@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),  
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2025-11-11
+
+### Added
+
+* `unescape_stream_into!`: A new runtime-agnostic macro to drive the unescaping process. This macro allows you to provide `async` or `sync` expressions for reading and writing, hiding the `loop`, `try_unescape_next`, and `finish` boilerplate. This is now the recommended way to process streams.
+
+### Fixed
+
+* Fixed a critical bug in `ReadChunkSource::with_capacity` (now `with_buffer_size`) where it would create a 0-length buffer, causing `std::io::Read` to immediately report EOF.
+
+### Changed
+
+* The `ChunkSource` trait, `ReadChunkSource` struct, and `unescape_from_source` function are now deprecated. They are superseded by the more flexible and runtime-agnostic `unescape_stream_into!` macro, which achieves the same goal for both `sync` and `async` code.
+
 ## [0.3.0] - 2025-09-30
 
 ### 🎉 Added

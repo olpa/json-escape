@@ -1,7 +1,7 @@
 [package]
 name = "json-escape"
 description = "A no_std, zero-copy, allocation-free library for streaming JSON string escaping and unescaping. Ergonomic, fast, RFC 8259 compliant, with layered APIs for iterators, I/O streaming, and low-level tokens."
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 authors = ["Victor <victorayo206@example.com>"]
 rust-version = "1.87"

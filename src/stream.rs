@@ -92,6 +92,88 @@ use crate::{
     token::{UnescapeTokens, UnescapedToken, unescape},
 };
 
+// TODO: Doc
+/// Coming...
+#[macro_export]
+macro_rules! unescape_stream_into {
+    (
+        $Read:ident: $read:expr,
+        $Write:ident: |$token:ident| $write:expr,
+    ) => {
+        // Made them ident so lsp would make doc appear for help
+
+        // ensure the examples compile
+
+        /// Provide the read op (async/sync) as an expression resulting in Option<impl AsRef<[u8]>>
+        /// like:
+        /// ```rust
+        /// unescape_stream_into! {
+        ///     Read: {
+        ///         // perform read... like
+        ///         let read = src.read(buf).await?;
+        ///         if read > 0 {
+        ///             Some(buf)
+        ///         } else {
+        ///             None
+        ///         }
+        ///     }
+        ///     ....
+        /// }
+        /// ```
+        /// Since we're in macro, the op can return error and other things the surrounding function can catch
+        #[allow(dead_code)]
+        #[allow(non_snake_case)]
+        fn $Read() -> Option<impl AsRef<[u8]>> {
+            unimplemented!();
+            #[allow(unreachable_code)]
+            Some(b"")
+        }
+
+        /// Provide the write op (async/sync) as an expression taking UnescapedToken<'_>
+        /// like:
+        /// ```rust
+        /// unescape_stream_into! {
+        ///     ...
+        ///     Write: |token| {
+        ///         println!("{token:#?}")
+        ///     }
+        /// }
+        /// ```
+        #[allow(dead_code)]
+        #[allow(non_snake_case)]
+        #[allow(unused_variables)]
+        fn $Write($token: $crate::stream::UnescapedToken<'_>) {
+            unimplemented!();
+        }
+
+        let mut unescaper = $crate::stream::UnescapeStream::new();
+        loop {
+            if let Some(part) = $read {
+                // Process the next part of the stream.
+                let (boundary_char, rest_of_part) = unescaper.try_unescape_next(part)?;
+
+                // 1. Handle the character that may have spanned the boundary.
+                if let Some(boundary_char) = boundary_char {
+                    let $token = $crate::token::UnescapedToken::Unescaped(boundary_char);
+                    $write
+                }
+
+                // 2. Process the rest of the current part.
+                for result in rest_of_part {
+                    let unescaped_part = result?;
+                    let $token = unescaped_part;
+                    $write
+                }
+            } else {
+                break;
+            }
+        }
+
+        // IMPORTANT: Always call finish() to detect errors at the end of the stream.
+        unescaper.finish()?;
+    };
+}
+
 /// A streaming JSON string unescaper that operates over byte slices.
 ///
 /// This struct is the main entry point for streaming unescaping. It maintains
@@ -538,6 +620,8 @@ impl<R, B> ReadChunkSource<R, B> {
     ///
     /// This is a convenience method that creates a new `Vec<u8>` with the given
     /// capacity to use as the internal buffer.
+    //
+    // TODO: This does nothing... it'll not read shit.
     pub fn with_capacity(reader: R, capacity: usize) -> ReadChunkSource<R, Vec<u8>> {
         ReadChunkSource::new(reader, Vec::with_capacity(capacity))
     }
@@ -971,5 +1055,133 @@ mod tests {
             Err(UnescapeFnError::Dst("write error")) => (), // pass
             _ => panic!("Expected a destination error"),
         }
+    }
+
+    #[test]
+    fn macro_stream() {
+        fn sync_stream() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+            // The surrogate pair `\uD83D\uDE00` (😀) is split across parts.
+            let mut parts = std::vec![
+                br#"{"message": "Hello, W\"orld! \uD83D"#.as_slice(),
+                br#"\uDE00"}"#.as_slice(),
+            ]
+            .into_iter();
+
+            let mut unescaped_string = std::string::String::new();
+
+            unescape_stream_into! {
+                Read: {
+                    parts.next()
+                },
+                Write: |token| {
+                    match token {
+                         UnescapedToken::Literal(literal) => {
+                             unescaped_string.push_str(std::str::from_utf8(literal)?)
+                         }
+                         UnescapedToken::Unescaped(ch) => unescaped_string.push(ch),
+                     }
+                },
+            };
+
+            assert_eq!(unescaped_string, r#"{"message": "Hello, W"orld! 😀"}"#);
+            Ok(())
+        }
+
+        fn sync_read() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+            let mut read = &br#"{"message": "Hello, W\"orld! \uD83D\uDE00"}"#[..];
+            let buffer = &mut [0u8; 5][..];
+
+            let mut unescaped_string = std::string::String::new();
+            use std::io::Read;
+            unescape_stream_into! {
+                Read: {
+                    let n = read.read(buffer)?;
+                    if n == 0 {
+                        // break
+                        None
+                    } else {
+                        Some(&buffer[..n])
+                    }
+                },
+                Write: |token| {
+                    match token {
+                         UnescapedToken::Literal(literal) => {
+                             unescaped_string.push_str(std::str::from_utf8(literal)?)
+                         }
+                         UnescapedToken::Unescaped(ch) => unescaped_string.push(ch),
+                     }
+                },
+            };
+
+            assert_eq!(unescaped_string, r#"{"message": "Hello, W"orld! 😀"}"#);
+            Ok(())
+        }
+
+        async fn async_stream() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+            struct AsyncIter<'a> {
+                iter: <Vec<&'a [u8]> as IntoIterator>::IntoIter,
+            }
+
+            impl<'a> AsyncIter<'a> {
+                async fn next(&mut self) -> Option<&'a [u8]> {
+                    self.iter.next()
+                }
+            }
+
+            struct AsyncWrite {
+                write: std::string::String,
+            }
+
+            impl AsyncWrite {
+                async fn write(
+                    &mut self,
+                    token: UnescapedToken<'_>,
+                ) -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+                    match token {
+                        UnescapedToken::Literal(literal) => {
+                            self.write.push_str(std::str::from_utf8(literal)?)
+                        }
+                        UnescapedToken::Unescaped(ch) => self.write.push(ch),
+                    }
+                    Ok(())
+                }
+            }
+
+            // The surrogate pair `\uD83D\uDE00` (😀) is split across parts.
+            let mut parts = AsyncIter {
+                iter: std::vec![
+                    br#"{"message": "Hello, W\"orld! \uD83D"#.as_slice(),
+                    br#"\uDE00"}"#.as_slice(),
+                ]
+                .into_iter(),
+            };
+
+            let mut unescaped_string = AsyncWrite {
+                write: std::string::String::new(),
+            };
+
+            unescape_stream_into! {
+                Read: {
+                    parts.next().await
+                },
+                Write: |token| {
+                    unescaped_string.write(token).await?
+                },
+            };
+
+            assert_eq!(
+                unescaped_string.write,
+                r#"{"message": "Hello, W"orld! 😀"}"#
+            );
+            Ok(())
+        }
+
+        sync_stream().unwrap();
+        sync_read().unwrap();
+
+        let fut = std::pin::pin!(async_stream());
+        use std::future::Future;
+        let result = fut.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(matches!(result, std::task::Poll::Ready(Ok(()))))
     }
 }
