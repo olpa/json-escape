@@ -365,22 +365,15 @@ impl<'a> Iterator for EscapeTokens<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-
-        if let Some(escaped) = Self::escape(self.bytes[0]) {
-            // --- Handle Escape ---
-            // An escapable byte is at the beginning of the slice.
-            self.bytes = &self.bytes[1..];
-            Some(EscapedToken::Escaped(escaped))
-        } else {
-            // --- Handle Literal ---
-            // SAFETY: Input is string
-            let (literal, rest) = unsafe { Self::split_at_escape(self.bytes) };
-            self.bytes = rest;
-            Some(EscapedToken::Literal(literal))
-        }
+        next_byte_token(&mut self.bytes).map(|token| match token {
+            EscapedByteToken::Literal(literal) => {
+                // SAFETY: `self.bytes` came from a `&str` (see `EscapeTokens::new`),
+                // and escapable bytes are single-byte ASCII, so `next_byte_token`
+                // only ever splits the slice at UTF-8 boundaries.
+                EscapedToken::Literal(unsafe { str::from_utf8_unchecked(literal) })
+            }
+            EscapedByteToken::Escaped(escaped) => EscapedToken::Escaped(escaped),
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -481,27 +474,37 @@ impl<'a> EscapeByteTokens<'a> {
     }
 }
 
+/// Advances `bytes` past the next token of the escaped stream and returns it.
+///
+/// This is the single scanning step shared by the [`EscapeTokens`] and
+/// [`EscapeByteTokens`] iterators. It only ever splits the slice right before
+/// or after an escapable byte, which is always single-byte ASCII.
+#[inline(always)]
+fn next_byte_token<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if let Some(escaped) = EscapeTokens::escape(bytes[0]) {
+        // --- Handle Escape ---
+        // An escapable byte is at the beginning of the slice.
+        *bytes = &bytes[1..];
+        Some(EscapedByteToken::Escaped(escaped))
+    } else {
+        // --- Handle Literal ---
+        let pos = EscapeTokens::find_escape_char(bytes).unwrap_or(bytes.len());
+        let (literal, rest) = bytes.split_at(pos);
+        *bytes = rest;
+        Some(EscapedByteToken::Literal(literal))
+    }
+}
+
 impl<'a> Iterator for EscapeByteTokens<'a> {
     type Item = EscapedByteToken<'a>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-
-        if let Some(escaped) = EscapeTokens::escape(self.bytes[0]) {
-            // --- Handle Escape ---
-            // An escapable byte is at the beginning of the slice.
-            self.bytes = &self.bytes[1..];
-            Some(EscapedByteToken::Escaped(escaped))
-        } else {
-            // --- Handle Literal ---
-            let pos = EscapeTokens::find_escape_char(self.bytes).unwrap_or(self.bytes.len());
-            let (literal, rest) = self.bytes.split_at(pos);
-            self.bytes = rest;
-            Some(EscapedByteToken::Literal(literal))
-        }
+        next_byte_token(&mut self.bytes)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
