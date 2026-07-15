@@ -365,10 +365,10 @@ impl<'a> Iterator for EscapeTokens<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        next_byte_token(&mut self.bytes).map(|token| match token {
+        escape_iter_next(&mut self.bytes).map(|token| match token {
             EscapedByteToken::Literal(literal) => {
                 // SAFETY: `self.bytes` came from a `&str` (see `EscapeTokens::new`),
-                // and escapable bytes are single-byte ASCII, so `next_byte_token`
+                // and escapable bytes are single-byte ASCII, so `escape_iter_next`
                 // only ever splits the slice at UTF-8 boundaries.
                 EscapedToken::Literal(unsafe { str::from_utf8_unchecked(literal) })
             }
@@ -377,7 +377,7 @@ impl<'a> Iterator for EscapeTokens<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        escape_size_hint(self.bytes)
+        escape_iter_size_hint(self.bytes)
     }
 }
 
@@ -469,12 +469,35 @@ impl<'a> EscapeByteTokens<'a> {
     }
 }
 
+impl<'a> Iterator for EscapeByteTokens<'a> {
+    type Item = EscapedByteToken<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        escape_iter_next(&mut self.bytes)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        escape_iter_size_hint(self.bytes)
+    }
+}
+
+impl<'a> FusedIterator for EscapeByteTokens<'a> {}
+
+//------------------------------------------------------------------------------
+// Shared core of the escape iterators
+//
+// `EscapeTokens` and `EscapeByteTokens` differ only in the type of their
+// literal tokens (`&str` vs `&[u8]`); the actual scanning logic lives in the
+// two functions below and is shared by both `Iterator` implementations.
+//------------------------------------------------------------------------------
+
 /// Bounds on the number of tokens the escaped stream will yield for `bytes`.
 ///
 /// Shared by the `size_hint` of the [`EscapeTokens`] and [`EscapeByteTokens`]
 /// iterators.
 #[inline(always)]
-fn escape_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
+fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
     if bytes.is_empty() {
         (0, Some(0))
     } else {
@@ -489,7 +512,7 @@ fn escape_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
 /// [`EscapeByteTokens`] iterators. It only ever splits the slice right before
 /// or after an escapable byte, which is always single-byte ASCII.
 #[inline(always)]
-fn next_byte_token<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
+fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
     if bytes.is_empty() {
         return None;
     }
@@ -507,21 +530,6 @@ fn next_byte_token<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
         Some(EscapedByteToken::Literal(literal))
     }
 }
-
-impl<'a> Iterator for EscapeByteTokens<'a> {
-    type Item = EscapedByteToken<'a>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        next_byte_token(&mut self.bytes)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        escape_size_hint(self.bytes)
-    }
-}
-
-impl<'a> FusedIterator for EscapeByteTokens<'a> {}
 
 //==============================================================================
 // Unescaping
