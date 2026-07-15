@@ -377,12 +377,7 @@ impl<'a> Iterator for EscapeTokens<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.bytes.is_empty() {
-            (0, Some(0))
-        } else {
-            // We'll yield at least 1 slice, and at most `len` slices if every byte is escaped.
-            (1, Some(self.bytes.len()))
-        }
+        escape_size_hint(self.bytes)
     }
 }
 
@@ -474,6 +469,20 @@ impl<'a> EscapeByteTokens<'a> {
     }
 }
 
+/// Bounds on the number of tokens the escaped stream will yield for `bytes`.
+///
+/// Shared by the `size_hint` of the [`EscapeTokens`] and [`EscapeByteTokens`]
+/// iterators.
+#[inline(always)]
+fn escape_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
+    if bytes.is_empty() {
+        (0, Some(0))
+    } else {
+        // We'll yield at least 1 slice, and at most `len` slices if every byte is escaped.
+        (1, Some(bytes.len()))
+    }
+}
+
 /// Advances `bytes` past the next token of the escaped stream and returns it.
 ///
 /// This is the single scanning step shared by the [`EscapeTokens`] and
@@ -508,12 +517,7 @@ impl<'a> Iterator for EscapeByteTokens<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.bytes.is_empty() {
-            (0, Some(0))
-        } else {
-            // We'll yield at least 1 slice, and at most `len` slices if every byte is escaped.
-            (1, Some(self.bytes.len()))
-        }
+        escape_size_hint(self.bytes)
     }
 }
 
