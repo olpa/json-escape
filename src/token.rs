@@ -443,8 +443,14 @@ pub enum EscapedByteToken<'a> {
     Literal(&'a [u8]),
     /// The `&'static str` representation of an escaped character (e.g., `r#"\n"#`).
     ///
-    /// Escape sequences are always ASCII, so this is a `str` even though the
-    /// surrounding stream is bytes.
+    /// This is a `str` even though the surrounding stream is bytes, because
+    /// the ground truth for escape sequences — the escape table — stores them
+    /// as `&'static str` constants. Handing that `str` through unchanged keeps
+    /// every path cheap: a byte-oriented consumer gets bytes with a free
+    /// `as_bytes()` call, whereas yielding `&[u8]` here would force
+    /// string-oriented consumers to convert back to the `str` the sequence
+    /// started as, which is inconvenient (an unchecked UTF-8 cast or a
+    /// redundant validation).
     Escaped(&'static str),
 }
 
