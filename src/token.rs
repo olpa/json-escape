@@ -106,37 +106,6 @@ impl<'a> EscapeTokens<'a> {
         ESCAPE_TABLE[byte as usize]
     }
 
-    /// Splits the slice at the first byte that needs to be escaped.
-    ///
-    /// The first element of the returned tuple is the literal part, which is
-    /// guaranteed to be valid UTF-8. The second is the rest of the slice,
-    /// which starts with an escapable byte, or is empty.
-    ///
-    /// # SAFETY
-    ///
-    /// The input byte slice `bytes` must be valid UTF-8. This is because the
-    /// function uses `from_utf8_unchecked`, relying on the fact that all
-    /// escapable characters are single-byte ASCII and thus cannot occur in
-    /// the middle of a multi-byte UTF-8 sequence.
-    #[inline(always)]
-    pub(crate) unsafe fn split_at_escape(bytes: &[u8]) -> (&str, &[u8]) {
-        // Find the first byte that needs escaping.
-        let pos = match Self::find_escape_char(bytes) {
-            // Found a backslash, the literal is the part before it.
-            Some(p) => p,
-            // No more backslashes, the rest of the slice is a literal.
-            None => bytes.len(),
-        };
-
-        let (literal_bytes, rest) = bytes.split_at(pos);
-        // SAFETY: `find_escape_char` guarantees `pos` is on a UTF-8 boundary
-        // because escapable characters are single-byte ASCII.
-        (
-            unsafe { std::str::from_utf8_unchecked(literal_bytes) },
-            rest,
-        )
-    }
-
     // Not public API. Exposed for test
     #[doc(hidden)]
     // This is the SIMD version, compiled only when the "simd" feature is enabled on nightly build.
@@ -508,7 +477,8 @@ impl<'a> FusedIterator for EscapeByteTokens<'a> {}
 //
 // `EscapeTokens` and `EscapeByteTokens` differ only in the type of their
 // literal tokens (`&str` vs `&[u8]`); the actual scanning logic lives in the
-// two functions below and is shared by both `Iterator` implementations.
+// functions below and is shared by both `Iterator` implementations. The
+// chunk-level step is also shared with the `crate::explicit` escape iterators.
 //------------------------------------------------------------------------------
 
 /// Bounds on the number of tokens the escaped stream will yield for `bytes`.
@@ -528,8 +498,16 @@ fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
 /// Advances `bytes` past the next token of the escaped stream and returns it.
 ///
 /// This is the single scanning step shared by the [`EscapeTokens`] and
-/// [`EscapeByteTokens`] iterators. It only ever splits the slice right before
-/// or after an escapable byte, which is always single-byte ASCII.
+/// [`EscapeByteTokens`] iterators.
+///
+/// # SAFETY
+///
+/// This function is safe, but the unsafe block in [`EscapeTokens::next`]
+/// relies on its splitting behavior: the slice is only ever split right
+/// before or after an escapable byte, and escapable bytes are single-byte
+/// ASCII, which cannot occur in the middle of a multi-byte UTF-8 sequence.
+/// Therefore, if the input is valid UTF-8, every yielded literal is too,
+/// and may be cast back to `&str` with `from_utf8_unchecked`.
 #[inline(always)]
 fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
     if bytes.is_empty() {
@@ -547,6 +525,45 @@ fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
         let (literal, rest) = bytes.split_at(pos);
         *bytes = rest;
         Some(EscapedByteToken::Literal(literal))
+    }
+}
+
+/// Advances `bytes` past the next chunk of the escaped stream: a literal
+/// followed by at most one escape sequence.
+///
+/// This is the chunk-level counterpart of [`escape_iter_next`], shared by the
+/// escape iterators of the [`crate::explicit`] module.
+///
+/// # SAFETY
+///
+/// This function is safe, but the unsafe block in
+/// [`crate::explicit::Escape`]'s `next` relies on its splitting behavior:
+/// the slice is only ever split around an escapable byte, and escapable
+/// bytes are single-byte ASCII, which cannot occur in the middle of a
+/// multi-byte UTF-8 sequence. Therefore, if the input is valid UTF-8, every
+/// returned literal is too, and may be cast back to `&str` with
+/// `from_utf8_unchecked`.
+#[inline(always)]
+pub(crate) fn escape_chunk_next<'a>(
+    bytes: &mut &'a [u8],
+) -> Option<(&'a [u8], Option<&'static str>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let pos = EscapeTokens::find_escape_char(bytes).unwrap_or(bytes.len());
+    let (literal, rest) = bytes.split_at(pos);
+    match rest.first() {
+        Some(&byte) => {
+            *bytes = &rest[1..];
+            let escaped = EscapeTokens::escape(byte)
+                .expect("find_escape_char found a byte not in ESCAPE_TABLE");
+            Some((literal, Some(escaped)))
+        }
+        None => {
+            *bytes = rest;
+            Some((literal, None))
+        }
     }
 }
 

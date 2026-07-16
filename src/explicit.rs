@@ -36,6 +36,8 @@
 //! assert!(escaper.next().is_none());
 //! ```
 //!
+//! There is also [`escape_bytes`] for escaping raw bytes.
+//!
 //! # Example: Unescaping
 //!
 //! ```
@@ -62,7 +64,7 @@
 
 #[cfg(feature = "alloc")]
 use crate::DecodeUtf8Error;
-use crate::token::{EscapeTokens, UnescapeTokens};
+use crate::token::{EscapeTokens, UnescapeTokens, escape_chunk_next};
 use crate::{UnescapeError, display_bytes_utf8};
 use core::fmt;
 use core::iter::FusedIterator;
@@ -136,28 +138,13 @@ impl<'a> Iterator for Escape<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-
-        // SAFETY: Input is string
-        let (literal, rest) = unsafe { EscapeTokens::split_at_escape(self.bytes) };
-
+        let (literal, escaped) = escape_chunk_next(&mut self.bytes)?;
         Some(EscapedChunk {
-            literal,
-            escaped: {
-                if rest.is_empty() {
-                    self.bytes = rest;
-                    None
-                } else {
-                    // An escapable byte is at the beginning of the slice.
-                    self.bytes = &rest[1..];
-                    Some(
-                        EscapeTokens::escape(rest[0])
-                            .expect("find_escape_char found a byte not in ESCAPE_TABLE"),
-                    )
-                }
-            },
+            // SAFETY: `self.bytes` came from a `&str` (see `escape_str`), and
+            // escapable bytes are single-byte ASCII, so `escape_chunk_next`
+            // only ever splits the slice at UTF-8 boundaries.
+            literal: unsafe { str::from_utf8_unchecked(literal) },
+            escaped,
         })
     }
 
@@ -251,6 +238,73 @@ impl<'a> From<Escape<'a>> for Cow<'a, str> {
                 }
             }
         }
+    }
+}
+
+/// Creates an iterator that yields chunks of an escaped JSON byte stream.
+///
+/// This is the byte-oriented counterpart of [`escape_str`]: the input need
+/// not be valid UTF-8, and the literal parts of the yielded chunks are byte
+/// slices.
+///
+/// See the [module-level documentation](self) for more details.
+#[inline]
+pub fn escape_bytes<I: AsRef<[u8]> + ?Sized>(input: &I) -> EscapeBytes<'_> {
+    EscapeBytes {
+        bytes: input.as_ref(),
+    }
+}
+
+/// A chunk of a JSON-escaped byte stream, separating the literal part from the escaped sequence.
+///
+/// This struct is yielded by the [`EscapeBytes`] iterator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscapedByteChunk<'a> {
+    /// A slice of the original input that did not require escaping.
+    literal: &'a [u8],
+    /// The escaped sequence (e.g., `r#"\n"#`, `r#"\""#`) that immediately follows the literal part.
+    /// Is `None` if this is the last chunk and it has no trailing escape.
+    escaped: Option<&'static str>,
+}
+
+impl<'a> EscapedByteChunk<'a> {
+    /// Returns the literal part of the chunk, which is a slice of the original input.
+    #[inline]
+    pub const fn literal(&self) -> &'a [u8] {
+        self.literal
+    }
+
+    /// Returns the escaped part of the chunk, if any.
+    #[inline]
+    pub const fn escaped(&self) -> Option<&'static str> {
+        self.escaped
+    }
+}
+
+/// An iterator over a byte slice that yields [`EscapedByteChunk`]s.
+///
+/// Created by the [`escape_bytes`] function.
+#[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct EscapeBytes<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Iterator for EscapeBytes<'a> {
+    type Item = EscapedByteChunk<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (literal, escaped) = escape_chunk_next(&mut self.bytes)?;
+        Some(EscapedByteChunk { literal, escaped })
+    }
+}
+
+impl<'a> FusedIterator for EscapeBytes<'a> {}
+
+impl fmt::Debug for EscapeBytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapeBytes").finish_non_exhaustive()
     }
 }
 
@@ -747,6 +801,13 @@ mod tests {
         }
     }
 
+    impl<'a> EscapedByteChunk<'a> {
+        /// Creates a new `EscapedByteChunk`.
+        const fn new(literal: &'a [u8], escaped: Option<&'static str>) -> Self {
+            Self { literal, escaped }
+        }
+    }
+
     impl<'a> UnescapedChunk<'a> {
         /// Creates a new `UnescapedChunk`.
         const fn new(literal: &'a [u8], unescaped: Option<char>) -> Self {
@@ -769,6 +830,39 @@ mod tests {
         );
         assert_eq!(it.next(), Some(EscapedChunk::new("c", None)), "Chunk 3");
         assert_eq!(it.next(), None, "End of iterator");
+    }
+
+    #[test]
+    fn escape_byte_chunks() {
+        let mut it = escape_bytes(b"a\nb\"c");
+        assert_eq!(
+            it.next(),
+            Some(EscapedByteChunk::new(b"a", Some(r#"\n"#))),
+            "Chunk 1"
+        );
+        assert_eq!(
+            it.next(),
+            Some(EscapedByteChunk::new(b"b", Some(r#"\""#))),
+            "Chunk 2"
+        );
+        assert_eq!(
+            it.next(),
+            Some(EscapedByteChunk::new(b"c", None)),
+            "Chunk 3"
+        );
+        assert_eq!(it.next(), None, "End of iterator");
+    }
+
+    #[test]
+    fn escape_byte_chunks_non_utf8() {
+        // A lone continuation byte is not valid UTF-8; it must pass through.
+        let mut it = escape_bytes(b"a\x80\"b");
+        assert_eq!(
+            it.next(),
+            Some(EscapedByteChunk::new(b"a\x80", Some(r#"\""#)))
+        );
+        assert_eq!(it.next(), Some(EscapedByteChunk::new(b"b", None)));
+        assert_eq!(it.next(), None);
     }
 
     #[test]
@@ -837,8 +931,10 @@ mod tests {
         fn assert_send_sync<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
         assert_send_sync::<Unescape<'_>>();
         assert_send_sync::<Escape<'_>>();
+        assert_send_sync::<EscapeBytes<'_>>();
 
         assert_send_sync::<UnescapedChunk<'_>>();
         assert_send_sync::<EscapedChunk<'_>>();
+        assert_send_sync::<EscapedByteChunk<'_>>();
     }
 }
