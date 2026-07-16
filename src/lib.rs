@@ -296,6 +296,11 @@ pub fn escape_bytes<I: AsRef<[u8]> + ?Sized>(input: &I) -> EscapeBytes<'_> {
 /// - For sequences of safe bytes, it yields a single borrowed slice (`&'a [u8]`).
 /// - For each byte that must be escaped, it yields a `'static` slice
 ///   containing the escaped representation (e.g., `br#"\n"#`).
+///
+/// # Trait Implementations
+///
+/// - **`PartialEq`**, **`PartialEq<B: AsRef<[u8]>>`**: Allows direct comparison of the escaped output. An `EscapeBytes` iterator is equal to another `EscapeBytes` or a byte slice if they produce an identical sequence of escaped bytes.
+/// - **`From<EscapeBytes<'a>> for Cow<'a, [u8]>`** (requires `alloc` feature): Provides an efficient way to convert the iterator into a potentially owned byte vector.
 #[derive(Clone)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeBytes<'a> {
@@ -320,6 +325,82 @@ impl<'a> FusedIterator for EscapeBytes<'a> {}
 impl fmt::Debug for EscapeBytes<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EscapeBytes").finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]> + ?Sized> PartialEq<B> for EscapeBytes<'_> {
+    /// Compares the escaped output with any byte-slice-like object.
+    ///
+    /// This is primarily a convenience for testing, allowing you to check the
+    /// fully concatenated result of an `EscapeBytes` iterator against a known
+    /// `&[u8]` or `&str`.
+    ///
+    /// The notion of equality is based on the **output**, not the iterator's internal state.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use json_escape::escape_bytes;
+    ///
+    /// let escaper = escape_bytes(b"key\tvalue");
+    ///
+    /// // The escaper's output, when concatenated, equals the right-hand side.
+    /// assert_eq!(escaper, br#"key\tvalue"#);
+    /// ```
+    fn eq(&self, other: &B) -> bool {
+        let mut other = other.as_ref();
+        for chunk in self.clone() {
+            if !other.starts_with(chunk) {
+                return false;
+            }
+            other = &other[chunk.len()..];
+        }
+        // We completely searched it
+        other.is_empty()
+    }
+}
+
+impl<'a, 'b> PartialEq<EscapeBytes<'a>> for EscapeBytes<'b> {
+    /// Compares two `EscapeBytes` iterators for equality.
+    ///
+    /// Two `EscapeBytes` iterators are considered equal if they'll produce the same **output**.
+    /// It first performs a fast check on the underlying byte slices.
+    fn eq(&self, other: &EscapeBytes<'a>) -> bool {
+        // Fast path: if they are views into the same underlying data.
+        self.inner.bytes == other.inner.bytes || chunks_eq(self.clone(), other.clone())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<EscapeBytes<'a>> for Cow<'a, [u8]> {
+    /// Efficiently collects the escaped parts into a `Cow<'a, [u8]>`.
+    ///
+    /// This implementation is optimized to avoid allocation if possible:
+    /// - If the input requires **no escaping**, it returns `Cow::Borrowed`
+    ///   with a slice of the original bytes.
+    /// - If escaping is needed, it allocates a `Vec<u8>` and returns `Cow::Owned`.
+    ///
+    /// **Requires the `alloc` feature.**
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "alloc")] {
+    /// use json_escape::escape_bytes;
+    /// use std::borrow::Cow;
+    ///
+    /// // No escaping needed, so no allocation occurs.
+    /// let cow_borrowed: Cow<[u8]> = escape_bytes(b"plain text").into();
+    /// assert!(matches!(cow_borrowed, Cow::Borrowed(_)));
+    ///
+    /// // Escaping is required, so a new Vec<u8> is allocated.
+    /// let cow_owned: Cow<[u8]> = escape_bytes(b"text with\nnewline").into();
+    /// assert!(matches!(cow_owned, Cow::Owned(_)));
+    /// assert_eq!(cow_owned.as_ref(), br#"text with\nnewline"#);
+    /// # }
+    /// ```
+    fn from(iter: EscapeBytes<'a>) -> Self {
+        iter.inner.into()
     }
 }
 
@@ -1558,6 +1639,32 @@ mod tests {
         assert_eq!(iter.next(), Some(&br#"\""#[..]));
         assert_eq!(iter.next(), Some(&b"b"[..]));
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_partial_eq() {
+        assert_eq!(escape_bytes(b"key\tvalue"), br#"key\tvalue"#);
+        assert_ne!(escape_bytes(b"key\tvalue"), b"key\tvalue");
+        // Iterator-to-iterator: same output from different underlying data.
+        assert_eq!(escape_bytes(b"a\nb"), escape_bytes(b"a\nb".as_slice()));
+        assert_ne!(escape_bytes(b"a\nb"), escape_bytes(b"a\tb"));
+    }
+
+    #[test]
+    fn test_escape_bytes_cow() {
+        // No escaping needed: borrows the original input.
+        let borrowed: Cow<[u8]> = escape_bytes(b"plain").into();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), b"plain");
+
+        // Escaping needed: allocates.
+        let owned: Cow<[u8]> = escape_bytes(b"a\x80\nb").into();
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), b"a\x80\\nb");
+
+        let empty: Cow<[u8]> = escape_bytes(b"").into();
+        assert!(matches!(empty, Cow::Borrowed(_)));
+        assert!(empty.is_empty());
     }
 
     // ===================== Unescape ===================== //

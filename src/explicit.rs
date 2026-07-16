@@ -64,7 +64,9 @@
 
 #[cfg(feature = "alloc")]
 use crate::DecodeUtf8Error;
-use crate::token::{EscapeTokens, UnescapeTokens, escape_chunk_next, escape_iter_size_hint};
+use crate::token::{
+    EscapeByteTokens, EscapeTokens, UnescapeTokens, escape_chunk_next, escape_iter_size_hint,
+};
 use crate::{UnescapeError, display_bytes_utf8};
 use core::fmt;
 use core::iter::FusedIterator;
@@ -281,6 +283,44 @@ impl<'a> EscapedByteChunk<'a> {
     pub const fn escaped(&self) -> Option<&'static str> {
         self.escaped
     }
+
+    /// Returns a displayable wrapper that will format the chunk as a UTF-8 string.
+    ///
+    /// If the literal part of the chunk contains invalid UTF-8 sequences, this
+    /// will result in a `fmt::Error`.
+    pub fn display_utf8(&self) -> DisplayEscapedByteChunk<'_> {
+        DisplayEscapedByteChunk {
+            chunk: self,
+            lossy: false,
+        }
+    }
+
+    /// Returns a displayable wrapper that will format the chunk as a lossy UTF-8 string.
+    ///
+    /// Any invalid UTF-8 sequences in the literal part of the chunk will be
+    /// replaced with the U+FFFD replacement character.
+    pub fn display_utf8_lossy(&self) -> DisplayEscapedByteChunk<'_> {
+        DisplayEscapedByteChunk {
+            chunk: self,
+            lossy: true,
+        }
+    }
+}
+
+/// Helper struct for safely displaying an [`EscapedByteChunk`].
+pub struct DisplayEscapedByteChunk<'a> {
+    chunk: &'a EscapedByteChunk<'a>,
+    lossy: bool,
+}
+
+impl<'a> fmt::Display for DisplayEscapedByteChunk<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        display_bytes_utf8(self.chunk.literal, f, self.lossy)?;
+        if let Some(s) = self.chunk.escaped {
+            f.write_str(s)?;
+        }
+        Ok(())
+    }
 }
 
 /// An iterator over a byte slice that yields [`EscapedByteChunk`]s.
@@ -311,6 +351,78 @@ impl<'a> FusedIterator for EscapeBytes<'a> {}
 impl fmt::Debug for EscapeBytes<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EscapeBytes").finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]> + ?Sized> PartialEq<B> for EscapeBytes<'_> {
+    /// Compares the escaped output with any byte-slice-like object.
+    ///
+    /// This is a convenience for testing, allowing you to check the fully
+    /// concatenated result of an `EscapeBytes` iterator against a known
+    /// `&[u8]` or `&str`.
+    fn eq(&self, other: &B) -> bool {
+        let mut other = other.as_ref();
+        for chunk in self.clone() {
+            // Check literal part
+            if !other.starts_with(chunk.literal) {
+                return false;
+            }
+            other = &other[chunk.literal.len()..];
+
+            // Check escaped part
+            if let Some(escaped_str) = chunk.escaped {
+                if !other.starts_with(escaped_str.as_bytes()) {
+                    return false;
+                }
+                other = &other[escaped_str.len()..];
+            }
+        }
+        other.is_empty()
+    }
+}
+
+impl<'a, 'b> PartialEq<EscapeBytes<'a>> for EscapeBytes<'b> {
+    /// Compares two `EscapeBytes` iterators for equality.
+    ///
+    /// Two `EscapeBytes` iterators are considered equal if they'll produce the same **output**.
+    /// It first performs a fast check on the underlying byte slices.
+    fn eq(&self, other: &EscapeBytes<'a>) -> bool {
+        // The crate parallel is easier
+        crate::EscapeBytes {
+            inner: EscapeByteTokens::new(self.bytes),
+        } == crate::EscapeBytes {
+            inner: EscapeByteTokens::new(other.bytes),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<EscapeBytes<'a>> for Cow<'a, [u8]> {
+    /// Efficiently collects the escaped parts into a `Cow<'a, [u8]>`.
+    ///
+    /// This implementation is optimized to avoid allocation if possible:
+    /// - If the input requires **no escaping**, it returns `Cow::Borrowed`
+    ///   with a slice of the original bytes.
+    /// - If escaping is needed, it allocates a `Vec<u8>` and returns `Cow::Owned`.
+    fn from(mut iter: EscapeBytes<'a>) -> Self {
+        match iter.next() {
+            None => Cow::Borrowed(&[][..]),
+            Some(first) => {
+                if first.escaped.is_none() {
+                    // No escape in the first (and only) chunk, so no escaping was needed.
+                    Cow::Borrowed(first.literal)
+                } else {
+                    // Escaping occurred. We must allocate.
+                    let mut buf = Vec::with_capacity(
+                        first.literal.len() + first.escaped.unwrap().len() + iter.bytes.len(),
+                    );
+                    buf.extend_from_slice(first.literal);
+                    buf.extend_from_slice(first.escaped.unwrap().as_bytes());
+                    buf.extend(iter);
+                    Cow::Owned(buf)
+                }
+            }
+        }
     }
 }
 
@@ -745,7 +857,7 @@ impl<'a> fmt::Display for DisplayUnescape<'a> {
 mod iter_traits {
     use crate::token::append_char;
 
-    use super::{EscapedChunk, UnescapedChunk};
+    use super::{EscapedByteChunk, EscapedChunk, UnescapedChunk};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -767,6 +879,29 @@ mod iter_traits {
                 self.push_str(chunk.literal);
                 if let Some(escaped_str) = chunk.escaped {
                     self.push_str(escaped_str);
+                }
+            });
+        }
+    }
+
+    /// Collects an iterator of escaped byte chunks into a byte vector.
+    impl<'a> FromIterator<EscapedByteChunk<'a>> for Vec<u8> {
+        #[inline]
+        fn from_iter<I: IntoIterator<Item = EscapedByteChunk<'a>>>(iter: I) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend(iter);
+            buf
+        }
+    }
+
+    /// Extends a byte vector with an iterator of escaped byte chunks.
+    impl<'a> Extend<EscapedByteChunk<'a>> for Vec<u8> {
+        #[inline]
+        fn extend<I: IntoIterator<Item = EscapedByteChunk<'a>>>(&mut self, iter: I) {
+            iter.into_iter().for_each(move |chunk| {
+                self.extend_from_slice(chunk.literal);
+                if let Some(escaped_str) = chunk.escaped {
+                    self.extend_from_slice(escaped_str.as_bytes());
                 }
             });
         }
@@ -857,6 +992,37 @@ mod tests {
             "Chunk 3"
         );
         assert_eq!(it.next(), None, "End of iterator");
+    }
+
+    #[test]
+    fn escape_byte_chunks_partial_eq_cow_display() {
+        // PartialEq against byte-slice-like objects and other iterators.
+        assert_eq!(escape_bytes(b"key\tvalue"), br#"key\tvalue"#);
+        assert_ne!(escape_bytes(b"key\tvalue"), b"key\tvalue");
+        assert_eq!(escape_bytes(b"a\nb"), escape_bytes(b"a\nb".as_slice()));
+        assert_ne!(escape_bytes(b"a\nb"), escape_bytes(b"a\tb"));
+
+        // Cow conversion: borrowed when no escaping is needed, owned otherwise.
+        let borrowed: Cow<[u8]> = escape_bytes(b"plain").into();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), b"plain");
+
+        let owned: Cow<[u8]> = escape_bytes(b"a\x80\nb").into();
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), b"a\x80\\nb");
+
+        // Collecting chunks into a byte vector.
+        let collected: alloc::vec::Vec<u8> = escape_bytes(b"a\x80\nb").collect();
+        assert_eq!(collected, b"a\x80\\nb");
+
+        // Display wrappers on chunks.
+        let chunk = escape_bytes(b"a\nb").next().unwrap();
+        assert_eq!(alloc::format!("{}", chunk.display_utf8()), r#"a\n"#);
+        let chunk = escape_bytes(b"\x80\n").next().unwrap();
+        assert_eq!(
+            alloc::format!("{}", chunk.display_utf8_lossy()),
+            "\u{FFFD}\\n"
+        );
     }
 
     #[test]

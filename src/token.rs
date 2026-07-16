@@ -428,8 +428,12 @@ pub enum EscapedByteToken<'a> {
 }
 
 impl<'a> EscapedByteToken<'a> {
+    /// Returns the token's content as a byte slice, regardless of variant.
+    ///
+    /// For `Literal` this is the borrowed input slice; for `Escaped` it is
+    /// the byte representation of the `&'static str` escape sequence.
     #[inline(always)]
-    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+    pub fn as_bytes(&self) -> &'a [u8] {
         match self {
             EscapedByteToken::Literal(b) => b,
             EscapedByteToken::Escaped(s) => s.as_bytes(),
@@ -446,7 +450,7 @@ impl<'a> EscapedByteToken<'a> {
 #[derive(Clone, Debug)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeByteTokens<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> EscapeByteTokens<'a> {
@@ -471,6 +475,32 @@ impl<'a> Iterator for EscapeByteTokens<'a> {
 }
 
 impl<'a> FusedIterator for EscapeByteTokens<'a> {}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<EscapeByteTokens<'a>> for Cow<'a, [u8]> {
+    /// Efficiently collects the escaped parts into a `Cow<'a, [u8]>`.
+    ///
+    /// This implementation is optimized to avoid allocation if possible:
+    /// - If the input requires **no escaping**, it returns `Cow::Borrowed`
+    ///   with a slice of the original bytes.
+    /// - If escaping is needed, it allocates a `Vec<u8>` and returns `Cow::Owned`.
+    fn from(mut iter: EscapeByteTokens<'a>) -> Self {
+        match iter.next() {
+            None => Cow::Borrowed(&[][..]),
+            Some(EscapedByteToken::Literal(b)) if iter.bytes.is_empty() => {
+                // No escape in the first (and only) chunk, so no escaping was needed.
+                Cow::Borrowed(b)
+            }
+            Some(first) => {
+                // Escaping occurred. We must allocate.
+                let mut buf = Vec::with_capacity(first.as_bytes().len() + iter.bytes.len());
+                buf.extend_from_slice(first.as_bytes());
+                buf.extend(iter);
+                Cow::Owned(buf)
+            }
+        }
+    }
+}
 
 //------------------------------------------------------------------------------
 // Shared core of the escape iterators
@@ -1178,7 +1208,7 @@ pub(crate) fn append_char(buf: &mut Vec<u8>, c: char) {
 
 #[cfg(feature = "alloc")]
 mod iter_traits {
-    use super::{EscapedToken, UnescapedToken, append_char};
+    use super::{EscapedByteToken, EscapedToken, UnescapedToken, append_char};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -1199,6 +1229,25 @@ mod iter_traits {
             iter.into_iter().for_each(move |token| {
                 self.push_str(token.as_str());
             });
+        }
+    }
+
+    /// Collects an iterator of escaped byte tokens into a byte vector.
+    impl<'a> FromIterator<EscapedByteToken<'a>> for Vec<u8> {
+        #[inline]
+        fn from_iter<I: IntoIterator<Item = EscapedByteToken<'a>>>(iter: I) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend(iter);
+            buf
+        }
+    }
+
+    /// Extends a byte vector with an iterator of escaped byte tokens.
+    impl<'a> Extend<EscapedByteToken<'a>> for Vec<u8> {
+        #[inline]
+        fn extend<I: IntoIterator<Item = EscapedByteToken<'a>>>(&mut self, iter: I) {
+            iter.into_iter()
+                .for_each(move |token| self.extend_from_slice(token.as_bytes()));
         }
     }
 
@@ -1412,6 +1461,32 @@ mod tests {
         assert_eq!(iter.next(), Some(EscapedByteToken::Escaped(r#"\""#)));
         assert_eq!(iter.next(), Some(EscapedByteToken::Literal(b"b")));
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_collect_and_cow() {
+        // FromIterator<EscapedByteToken> for Vec<u8>.
+        let collected: alloc::vec::Vec<u8> = escape_bytes(b"a\x80\nb").collect();
+        assert_eq!(collected, b"a\x80\\nb");
+
+        // Cow conversion: borrowed when no escaping is needed, owned otherwise.
+        let borrowed: Cow<[u8]> = escape_bytes(b"plain").into();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), b"plain");
+
+        let owned: Cow<[u8]> = escape_bytes(b"a\nb").into();
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), br#"a\nb"#);
+
+        let empty: Cow<[u8]> = escape_bytes(b"").into();
+        assert!(matches!(empty, Cow::Borrowed(_)));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_escaped_byte_token_as_bytes() {
+        let tokens: alloc::vec::Vec<_> = escape_bytes(b"a\nb").map(|t| t.as_bytes()).collect();
+        assert_eq!(tokens, [&b"a"[..], br#"\n"#, b"b"]);
     }
 
     #[test]
