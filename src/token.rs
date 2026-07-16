@@ -555,17 +555,16 @@ pub(crate) fn escape_chunk_next<'a>(
 
     let pos = EscapeTokens::find_escape_char(bytes).unwrap_or(bytes.len());
     let (literal, rest) = bytes.split_at(pos);
-    match rest.first() {
-        Some(&byte) => {
-            *bytes = &rest[1..];
-            let escaped = EscapeTokens::escape(byte)
-                .expect("find_escape_char found a byte not in ESCAPE_TABLE");
-            Some((literal, Some(escaped)))
-        }
-        None => {
-            *bytes = rest;
-            Some((literal, None))
-        }
+    if rest.is_empty() {
+        // No escape left: the rest of the input is a single trailing literal.
+        *bytes = rest;
+        Some((literal, None))
+    } else {
+        // An escapable byte follows the literal; consume it as well.
+        *bytes = &rest[1..];
+        let escaped = EscapeTokens::escape(rest[0])
+            .expect("find_escape_char found a byte not in ESCAPE_TABLE");
+        Some((literal, Some(escaped)))
     }
 }
 
