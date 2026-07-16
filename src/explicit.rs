@@ -132,6 +132,10 @@ impl<'a> fmt::Display for EscapedChunk<'a> {
 #[derive(Clone)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Escape<'a> {
+    /// Invariant: always a re-borrowed `&str`. The `from_utf8_unchecked` in
+    /// `next` relies on this together with the UTF-8 boundary guarantee (see
+    /// the shared-core section comment in `crate::token`). For arbitrary
+    /// bytes, use [`EscapeBytes`] instead.
     pub(crate) bytes: &'a [u8],
 }
 

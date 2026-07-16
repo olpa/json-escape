@@ -89,6 +89,10 @@ impl fmt::Display for EscapedToken<'_> {
 #[derive(Clone, Debug)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeTokens<'a> {
+    /// Invariant: always a re-borrowed `&str`. The `from_utf8_unchecked` in
+    /// `next` relies on this together with the UTF-8 boundary guarantee (see
+    /// the shared-core section comment below). For arbitrary bytes, use
+    /// [`EscapeByteTokens`] instead.
     pub(crate) bytes: &'a [u8],
 }
 
