@@ -518,6 +518,10 @@ impl<'a> From<EscapeByteTokens<'a>> for Cow<'a, [u8]> {
 // rely on this to cast literals back to `&str` with `from_utf8_unchecked`;
 // any change to the splitting behavior or to the escape set must re-audit
 // those callers (grep for "UTF-8 boundary guarantee").
+//
+// The two functions intentionally duplicate the find-split-consume step:
+// composing one from the other would add a redundant table lookup and an
+// unreachable branch to a hot path.
 //------------------------------------------------------------------------------
 
 /// Bounds on the number of items the escaped stream will yield for `bytes`.
@@ -539,7 +543,8 @@ pub(crate) fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
 /// Advances `bytes` past the next token of the escaped stream and returns it.
 ///
 /// This is the single scanning step shared by the [`EscapeTokens`] and
-/// [`EscapeByteTokens`] iterators.
+/// [`EscapeByteTokens`] iterators. It deliberately duplicates the scanning
+/// step of [`escape_chunk_next`] (see the section comment above).
 ///
 /// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
 /// section comment above.
@@ -567,7 +572,9 @@ fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
 /// followed by at most one escape sequence.
 ///
 /// This is the chunk-level counterpart of [`escape_iter_next`], shared by the
-/// escape iterators of the [`crate::explicit`] module.
+/// escape iterators of the [`crate::explicit`] module. It deliberately
+/// duplicates the scanning step of [`escape_iter_next`] (see the section
+/// comment above).
 ///
 /// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
 /// section comment above.
