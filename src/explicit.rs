@@ -143,8 +143,8 @@ impl<'a> Iterator for Escape<'a> {
         let (literal, escaped) = escape_chunk_next(&mut self.bytes)?;
         Some(EscapedChunk {
             // SAFETY: `self.bytes` came from a `&str` (see `escape_str`), and
-            // escapable bytes are single-byte ASCII, so `escape_chunk_next`
-            // only ever splits the slice at UTF-8 boundaries.
+            // `escape_chunk_next` upholds the UTF-8 boundary guarantee (see
+            // the shared-core section comment in `crate::token`).
             literal: unsafe { str::from_utf8_unchecked(literal) },
             escaped,
         })

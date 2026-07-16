@@ -342,8 +342,8 @@ impl<'a> Iterator for EscapeTokens<'a> {
         escape_iter_next(&mut self.bytes).map(|token| match token {
             EscapedByteToken::Literal(literal) => {
                 // SAFETY: `self.bytes` came from a `&str` (see `EscapeTokens::new`),
-                // and escapable bytes are single-byte ASCII, so `escape_iter_next`
-                // only ever splits the slice at UTF-8 boundaries.
+                // and `escape_iter_next` upholds the UTF-8 boundary guarantee
+                // (see the shared-core section comment below).
                 EscapedToken::Literal(unsafe { str::from_utf8_unchecked(literal) })
             }
             EscapedByteToken::Escaped(escaped) => EscapedToken::Escaped(escaped),
@@ -509,6 +509,15 @@ impl<'a> From<EscapeByteTokens<'a>> for Cow<'a, [u8]> {
 // literal tokens (`&str` vs `&[u8]`); the actual scanning logic lives in the
 // functions below and is shared by both `Iterator` implementations. The
 // chunk-level step is also shared with the `crate::explicit` escape iterators.
+//
+// UTF-8 boundary guarantee: `escape_iter_next` and `escape_chunk_next` split
+// the input only right before or after an escapable byte (an entry of
+// `ESCAPE_TABLE`), and escapable bytes are single-byte ASCII, which cannot
+// occur in the middle of a multi-byte UTF-8 sequence. Therefore, if the
+// input is valid UTF-8, every literal they yield is too. Unsafe callers may
+// rely on this to cast literals back to `&str` with `from_utf8_unchecked`;
+// any change to the splitting behavior or to the escape set must re-audit
+// those callers (grep for "UTF-8 boundary guarantee").
 //------------------------------------------------------------------------------
 
 /// Bounds on the number of items the escaped stream will yield for `bytes`.
@@ -532,14 +541,8 @@ pub(crate) fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
 /// This is the single scanning step shared by the [`EscapeTokens`] and
 /// [`EscapeByteTokens`] iterators.
 ///
-/// # SAFETY
-///
-/// This function is safe, but the unsafe block in [`EscapeTokens::next`]
-/// relies on its splitting behavior: the slice is only ever split right
-/// before or after an escapable byte, and escapable bytes are single-byte
-/// ASCII, which cannot occur in the middle of a multi-byte UTF-8 sequence.
-/// Therefore, if the input is valid UTF-8, every yielded literal is too,
-/// and may be cast back to `&str` with `from_utf8_unchecked`.
+/// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
+/// section comment above.
 #[inline(always)]
 fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
     if bytes.is_empty() {
@@ -566,15 +569,8 @@ fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
 /// This is the chunk-level counterpart of [`escape_iter_next`], shared by the
 /// escape iterators of the [`crate::explicit`] module.
 ///
-/// # SAFETY
-///
-/// This function is safe, but the unsafe block in
-/// [`crate::explicit::Escape`]'s `next` relies on its splitting behavior:
-/// the slice is only ever split around an escapable byte, and escapable
-/// bytes are single-byte ASCII, which cannot occur in the middle of a
-/// multi-byte UTF-8 sequence. Therefore, if the input is valid UTF-8, every
-/// returned literal is too, and may be cast back to `&str` with
-/// `from_utf8_unchecked`.
+/// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
+/// section comment above.
 #[inline(always)]
 pub(crate) fn escape_chunk_next<'a>(
     bytes: &mut &'a [u8],
