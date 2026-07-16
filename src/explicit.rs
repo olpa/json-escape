@@ -64,7 +64,7 @@
 
 #[cfg(feature = "alloc")]
 use crate::DecodeUtf8Error;
-use crate::token::{EscapeTokens, UnescapeTokens, escape_chunk_next};
+use crate::token::{EscapeTokens, UnescapeTokens, escape_chunk_next, escape_iter_size_hint};
 use crate::{UnescapeError, display_bytes_utf8};
 use core::fmt;
 use core::iter::FusedIterator;
@@ -148,7 +148,9 @@ impl<'a> Iterator for Escape<'a> {
         })
     }
 
-    // TODO: size_hint
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        escape_iter_size_hint(self.bytes)
+    }
 }
 
 impl<'a> FusedIterator for Escape<'a> {}
@@ -297,6 +299,10 @@ impl<'a> Iterator for EscapeBytes<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let (literal, escaped) = escape_chunk_next(&mut self.bytes)?;
         Some(EscapedByteChunk { literal, escaped })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        escape_iter_size_hint(self.bytes)
     }
 }
 

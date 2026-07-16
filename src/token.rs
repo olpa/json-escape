@@ -481,12 +481,14 @@ impl<'a> FusedIterator for EscapeByteTokens<'a> {}
 // chunk-level step is also shared with the `crate::explicit` escape iterators.
 //------------------------------------------------------------------------------
 
-/// Bounds on the number of tokens the escaped stream will yield for `bytes`.
+/// Bounds on the number of items the escaped stream will yield for `bytes`.
 ///
 /// Shared by the `size_hint` of the [`EscapeTokens`] and [`EscapeByteTokens`]
-/// iterators.
+/// iterators, as well as the escape iterators of the [`crate::explicit`]
+/// module: the chunk-level bounds are the same, since every chunk consumes at
+/// least one byte.
 #[inline(always)]
-fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
+pub(crate) fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
     if bytes.is_empty() {
         (0, Some(0))
     } else {
