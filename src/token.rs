@@ -1,8 +1,9 @@
 //! Provides low-level, granular, token-based JSON string processing.
 //!
 //! This module offers the most fundamental building blocks for both escaping and
-//! unescaping. It provides iterators, [`UnescapeTokens`] and [`EscapeTokens`],
-//! that walk a byte/string slice and yield tokens. This approach is highly flexible
+//! unescaping. It provides iterators, [`UnescapeTokens`], [`EscapeTokens`], and
+//! [`EscapeByteTokens`], that walk a byte/string slice and yield tokens. This
+//! approach is highly flexible
 //! and composable, allowing consumers to handle the data in a zero-copy,
 //! streaming fashion for literal (non-processed) parts.
 //!
@@ -19,6 +20,10 @@
 //! string slices from the `&'static str` representation of an escaped character.
 //! This allows for efficient, allocation-free iteration over a string to produce
 //! its JSON-escaped form.
+//!
+//! The [`EscapeByteTokens`] iterator is the byte-oriented counterpart: it
+//! accepts raw `&[u8]` input that need not be valid UTF-8 and yields
+//! [`EscapedByteToken`]s, whose literal parts are byte slices.
 
 #[cfg(feature = "alloc")]
 use crate::DecodeUtf8Error;
@@ -38,7 +43,7 @@ use alloc::{borrow::Cow, string::String, vec::Vec};
 // Escaping
 //==============================================================================
 
-/// Creates an iterator that yields tokens of an escaped JSON string.
+/// Creates a streaming JSON string escaper from a string slice.
 ///
 /// See the [module-level documentation](self) for more details.
 #[inline]
@@ -419,14 +424,13 @@ impl<'a> From<EscapeTokens<'a>> for Cow<'a, str> {
     }
 }
 
-/// Creates an iterator that yields tokens of an escaped JSON byte stream.
+/// Creates a streaming JSON string escaper from a byte slice.
 ///
 /// Unlike [`escape_str`], this accepts raw bytes rather than a validated
 /// `&str`, and its literal tokens are `&[u8]`. Escaping only ever triggers on
 /// `"`, `\`, and control bytes `0x00..=0x1F`, none of which can occur as the
 /// lead or a continuation byte of a multi-byte UTF-8 sequence — so the input
-/// need not be valid UTF-8 (or even a complete UTF-8 sequence, as when a
-/// chunk boundary splits a multi-byte character) for the scan to be correct.
+/// need not be valid UTF-8 for the scan to be correct.
 ///
 /// See the [module-level documentation](self) for more details.
 #[inline]
@@ -454,13 +458,22 @@ pub enum EscapedByteToken<'a> {
     Escaped(&'static str),
 }
 
+impl<'a> EscapedByteToken<'a> {
+    #[inline(always)]
+    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+        match self {
+            EscapedByteToken::Literal(b) => b,
+            EscapedByteToken::Escaped(s) => s.as_bytes(),
+        }
+    }
+}
+
 /// An iterator over a byte slice that yields [`EscapedByteToken`]s.
 ///
 /// This is the byte-oriented counterpart to [`EscapeTokens`], sharing its
 /// escape-scanning machinery. Unlike `EscapeTokens`, the input need not be
 /// valid UTF-8: escaping only ever triggers on single-byte ASCII (`"`, `\`,
-/// and control bytes), so arbitrary bytes — including incomplete UTF-8
-/// sequences at chunk boundaries — pass through literals untouched.
+/// and control bytes), so arbitrary bytes pass through literals untouched.
 #[derive(Clone, Debug)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeByteTokens<'a> {
@@ -541,7 +554,7 @@ fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
 // Unescaping
 //==============================================================================
 
-/// Creates an iterator that yields tokens of an unescaped JSON string.
+/// Creates a streaming JSON string unescaper from a byte slice.
 ///
 /// See the [module-level documentation](self) for more details.
 #[inline]
